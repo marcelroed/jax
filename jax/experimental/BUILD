@@ -96,6 +96,57 @@ py_library(
 )
 
 py_library(
+    name = "causal_conv",
+    srcs = [
+        "causal_conv.py",
+    ],
+    deps = [
+        "//jax",
+        "//jax/_src:core",
+        "//jax/_src:dtypes",
+        "//jax/_src:lax",
+        "//jax/_src:numpy",
+        "//jax/_src:typing",
+    ] + py_deps("numpy"),
+)
+
+py_library(
+    name = "fused_ce",
+    srcs = [
+        "fused_ce.py",
+    ],
+    deps = [
+        "//jax",
+        "//jax/_src:ad",
+        "//jax/_src:batching",
+        "//jax/_src:core",
+        "//jax/_src:dtypes",
+        "//jax/_src:lax",
+        "//jax/_src:mlir",
+        "//jax/_src:numpy",
+        "//jax/_src:typing",
+    ] + py_deps("numpy"),
+)
+
+py_library(
+    name = "fused_norm",
+    srcs = [
+        "fused_norm.py",
+    ],
+    deps = [
+        "//jax",
+        "//jax/_src:ad",
+        "//jax/_src:batching",
+        "//jax/_src:core",
+        "//jax/_src:dtypes",
+        "//jax/_src:lax",
+        "//jax/_src:mlir",
+        "//jax/_src:numpy",
+        "//jax/_src:typing",
+    ] + py_deps("numpy"),
+)
+
+py_library(
     name = "checkify",
     srcs = [
         "checkify.py",
