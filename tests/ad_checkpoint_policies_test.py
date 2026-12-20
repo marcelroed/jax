@@ -221,6 +221,78 @@ class AdCheckpointPoliciesTest(unittest.TestCase):
     )
     self.assertLess(dots_ai, dots_no_batch)
 
+  def test_default_policy_saves_ttt_dense_mlp_gate_up_and_fused_ce(self):
+    from jax.experimental.fused_ce import fused_linear_cross_entropy, fused_linear_cross_entropy_p
+
+    # Default policy (max_expansion_ratio=8.0) must:
+    # 1. SAVE packed DenseMLP [w_gate, w_up] projection ([4*8192, 512] @ [512, 3072],
+    #    BF16: AI ~433 FLOPs/B, expansion ~5.49x <= 8.0),
+    # 2. RECOMPUTE unfused Q @ K^T ([4, 4, 2048, 64] @ [4, 4, 2048, 64], 16x > 8.0),
+    # 3. RECOMPUTE unfused lm_head logits ([4*1024, 512] @ [512, 16384], 25.6x > 8.0),
+    # 4. SAVE fused_linear_cross_entropy (tiny per-token (ce, lse) outputs, AI >> 32).
+    policy = jax.checkpoint_policies.arithmetic_intensity_saveable()
+
+    x_mlp = core.ShapedArray((32768, 512), jnp.bfloat16)
+    w_gu = core.ShapedArray((512, 3072), jnp.bfloat16)
+    dnums_2d = (((1,), (0,)), ((), ()))
+    self.assertTrue(
+        policy(lax.dot_general_p, x_mlp, w_gu, dimension_numbers=dnums_2d)
+    )
+
+    q = core.ShapedArray((4, 4, 2048, 64), jnp.float32)
+    k = core.ShapedArray((4, 4, 2048, 64), jnp.float32)
+    dnums_attn = (((3,), (3,)), ((0, 1), (0, 1)))
+    self.assertFalse(
+        policy(lax.dot_general_p, q, k, dimension_numbers=dnums_attn)
+    )
+
+    # Unfused lm_head logits: both chunked F32 logits ([4096, 512] @ [512, 16384]
+    # -> f32, 12.8x) and full-seq BF16 logits ([32768, 512] @ [512, 16384], 21.3x)
+    # exceed max_expansion_ratio=8.0 -> RECOMPUTE.
+    h_lm = core.ShapedArray((4096, 512), jnp.bfloat16)
+    w_lm = core.ShapedArray((512, 16384), jnp.bfloat16)
+    self.assertFalse(
+        policy(
+            lax.dot_general_p,
+            h_lm,
+            w_lm,
+            dimension_numbers=dnums_2d,
+            preferred_element_type=jnp.float32,
+        )
+    )
+    h_lm_full = core.ShapedArray((32768, 512), jnp.bfloat16)
+    self.assertFalse(
+        policy(lax.dot_general_p, h_lm_full, w_lm, dimension_numbers=dnums_2d)
+    )
+
+    t_lm = core.ShapedArray((4096,), jnp.int32)
+    self.assertTrue(
+        policy(fused_linear_cross_entropy_p, h_lm, w_lm, t_lm, batched=False)
+    )
+
+    # End-to-end checkpointed fused_linear_cross_entropy should NOT re-run the
+    # forward primitive during backward (only 1 forward call in grad jaxpr).
+    rng = np.random.default_rng(7)
+    h = jnp.asarray(rng.standard_normal((128, 64)), jnp.float32) * 0.2
+    w = jnp.asarray(rng.standard_normal((64, 512)), jnp.float32) * 0.2
+    targets = jnp.asarray(rng.integers(0, 512, size=(128,)), jnp.int32)
+
+    def ce_block(hh, ww):
+      loss, _ = fused_linear_cross_entropy(hh, ww, targets, chunk_size=64, reduction="mean")
+      return loss
+
+    jaxpr_ai = jax.make_jaxpr(
+        jax.grad(jax.checkpoint(ce_block, policy=policy), (0, 1))
+    )(h, w)
+    jaxpr_none = jax.make_jaxpr(
+        jax.grad(
+            jax.checkpoint(ce_block, policy=jax.checkpoint_policies.nothing_saveable),
+            (0, 1),
+        )
+    )(h, w)
+    self.assertEqual(str(jaxpr_ai).count("fused_linear_cross_entropy["), 1)
+    self.assertEqual(str(jaxpr_none).count("fused_linear_cross_entropy["), 2)
+
 
 if __name__ == "__main__":
   unittest.main()

@@ -272,10 +272,48 @@ def _conv_general_dilated_flops_and_bytes(
   return flops, lhs_bytes + rhs_bytes, out_bytes
 
 
+def _fused_linear_cross_entropy_flops_and_bytes(
+    args: tuple[Any, ...], params: dict[str, Any]
+) -> tuple[float, float, float] | None:
+  if len(args) < 3:
+    return None
+  h, w, targets = args[0], args[1], args[2]
+  if not (hasattr(h, "shape") and hasattr(w, "shape") and
+          hasattr(targets, "shape") and hasattr(h, "dtype") and
+          hasattr(w, "dtype") and hasattr(targets, "dtype")):
+    return None
+  batched = bool(params.get("batched", False))
+  if batched:
+    if len(h.shape) != 3 or len(w.shape) != 3:
+      return None
+    batch, n_tok, d_dim = h.shape
+    v_dim = w.shape[2]
+  else:
+    if len(h.shape) != 2 or len(w.shape) != 2:
+      return None
+    batch = 1
+    n_tok, d_dim = h.shape
+    v_dim = w.shape[1]
+  dims = _safe_int_prod((batch, n_tok, d_dim, v_dim))
+  if dims is None:
+    return None
+  flops = 2.0 * batch * n_tok * d_dim * v_dim
+  in_bytes = (
+      batch * n_tok * d_dim * (dtypes.itemsize_bits(h.dtype) / 8.0)
+      + batch * d_dim * v_dim * (dtypes.itemsize_bits(w.dtype) / 8.0)
+      + batch * n_tok * (dtypes.itemsize_bits(targets.dtype) / 8.0)
+  )
+  promoted = dtypes.promote_types(h.dtype, w.dtype)
+  acc_bytes = 8.0 if promoted == np.dtype(np.float64) else 4.0
+  # Outputs are per-token (ce, lse), never the full [N, V] logits tensor.
+  out_bytes = 2.0 * batch * n_tok * acc_bytes
+  return flops, in_bytes, out_bytes
+
+
 def arithmetic_intensity_saveable(
     min_flops_per_byte: float = 32.0,
     *,
-    max_expansion_ratio: float | None = 4.0,
+    max_expansion_ratio: float | None = 8.0,
     save_custom_kernels: bool = True,
     save_names: Iterable[str] = (),
 ) -> Callable[..., bool]:
@@ -283,19 +321,23 @@ def arithmetic_intensity_saveable(
 
   Unlike ``dots_with_no_batch_dims_saveable``, this policy evaluates exact
   FLOPs-per-byte arithmetic intensity for both batched and unbatched
-  ``dot_general`` (e.g., per-head or TTT inner-loop projections) as well as
-  ``conv_general_dilated`` while rejecting large memory-expanding matrix
-  multiplies (such as unfused ``Q @ K^T`` attention scores) via
+  ``dot_general`` (e.g., per-head or TTT inner-loop projections),
+  ``conv_general_dilated``, and ``fused_linear_cross_entropy`` while rejecting
+  large memory-expanding matrix multiplies (such as unfused ``Q @ K^T``
+  attention scores or full-vocab ``lm_head`` projections) via
   ``max_expansion_ratio`` and recomputing low-intensity ops (pointwise
   activations, casts, normalizations, small block multiplies, and short
   depthwise convolutions).
 
   Args:
     min_flops_per_byte: Minimum ``flops / (input_bytes + output_bytes)`` needed
-      to save a ``dot_general`` or ``conv_general_dilated`` output.
+      to save a ``dot_general``, ``conv_general_dilated``, or
+      ``fused_linear_cross_entropy`` output.
     max_expansion_ratio: If not None, do not save an op whose
-      ``output_bytes > max_expansion_ratio * input_bytes`` (guards against
-      saving quadratic score matrices like ``Q @ K^T``).
+      ``output_bytes > max_expansion_ratio * input_bytes``. The default of
+      ``8.0`` retains packed SwiGLU FFN projections (e.g., ``[D, 2*M]`` with
+      ``~5.5x–6x`` expansion) while rejecting quadratic attention score
+      matrices (``16x+``) and unfused vocabulary logits (``32x+``).
     save_custom_kernels: If True, also save outputs of custom kernel primitives
       (see :func:`custom_kernels_saveable`).
     save_names: Optional checkpoint names (from :func:`checkpoint_name`) to
@@ -315,6 +357,8 @@ def arithmetic_intensity_saveable(
       stats = _dot_general_flops_and_bytes(args[0], args[1], params)
     elif prim is lax_convolution.conv_general_dilated_p and len(args) >= 2:
       stats = _conv_general_dilated_flops_and_bytes(args[0], args[1], params)
+    elif prim.name == "fused_linear_cross_entropy":
+      stats = _fused_linear_cross_entropy_flops_and_bytes(args, params)
     if stats is None:
       return False
     flops, in_bytes, out_bytes = stats

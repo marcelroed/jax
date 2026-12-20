@@ -364,6 +364,49 @@ class CausalDepthwiseConv1dTest(unittest.TestCase):
           np.asarray(a), np.asarray(b_val), rtol=1e-5, atol=1e-5
       )
 
+  def test_decode_step_short_seq_and_mixed_bf16_f32_weight_2nd_order_ad(self):
+    """Covers seq_len=1 < width-1 (decode step) and bf16 x + f32 weight."""
+    rng = np.random.default_rng(77)
+    b, s, c, width = 2, 1, 8, 4
+    w1 = width - 1
+    x = jnp.asarray(rng.standard_normal((b, s, c)), dtype=jnp.float32)
+    w = jnp.asarray(rng.standard_normal((width, c)), dtype=jnp.float32)
+    prev_x = jnp.asarray(rng.standard_normal((b, w1, c)), dtype=jnp.float32)
+    seg = jnp.asarray([[1], [2]], dtype=jnp.int32)
+    prev_seg = jnp.asarray([[0, 1, 1], [2, 2, 2]], dtype=jnp.int32)
+
+    y_prim = jax.jit(causal_depthwise_conv1d)(
+        x, w, prev_x=prev_x, segment_ids=seg, prev_seg=prev_seg
+    )
+    y_ref = _concat_reference(x, w, prev_x, seg, prev_seg)
+    np.testing.assert_allclose(np.asarray(y_prim), np.asarray(y_ref), rtol=1e-5, atol=1e-5)
+
+    def loss_fn(fn, a, bw, px):
+      y = fn(a, bw, prev_x=px, segment_ids=seg, prev_seg=prev_seg)
+      return jnp.sum(jnp.sin(y) + 0.5 * y * y)
+
+    g_p = jax.jit(jax.grad(lambda a, bw, px: loss_fn(causal_depthwise_conv1d, a, bw, px), (0, 1, 2)))(x, w, prev_x)
+    g_r = jax.grad(lambda a, bw, px: loss_fn(_concat_reference, a, bw, px), (0, 1, 2))(x, w, prev_x)
+    for a, bv in zip(g_p, g_r):
+      np.testing.assert_allclose(np.asarray(a), np.asarray(bv), rtol=1e-5, atol=1e-5)
+
+    # Mixed precision: bf16 x/prev_x with f32 weight (common in TTT / Transformer).
+    x_bf = x.astype(jnp.bfloat16)
+    px_bf = prev_x.astype(jnp.bfloat16)
+    g_bf = jax.jit(
+        jax.grad(
+            lambda a, bw, px: jnp.sum(
+                causal_depthwise_conv1d(
+                    a, bw, prev_x=px, segment_ids=seg, prev_seg=prev_seg
+                ).astype(jnp.float32) ** 2
+            ),
+            (0, 1, 2),
+        )
+    )(x_bf, w, px_bf)
+    self.assertEqual(g_bf[0].dtype, jnp.bfloat16)
+    self.assertEqual(g_bf[1].dtype, jnp.float32)
+    self.assertEqual(g_bf[2].dtype, jnp.bfloat16)
+
 
 if __name__ == "__main__":
   unittest.main()
