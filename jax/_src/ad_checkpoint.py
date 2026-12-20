@@ -180,6 +180,155 @@ def save_from_both_policies(policy_1, policy_2):
   return policy
 
 
+_CUSTOM_KERNEL_PRIMITIVE_NAMES = frozenset({
+    "pallas_call",
+    "triton_kernel_call",
+    "ffi_call",
+    "custom_call",
+    "cutlass_call_inner",
+    "mosaic_gpu_call",
+    "custom_vmap_call",
+})
+
+
+def custom_kernels_saveable(prim, *_, **__) -> bool:
+  """Save outputs of custom kernel primitives (Pallas, Triton, FFI, Mosaic, CUTLASS).
+
+  Preventing rematerialization of external fused kernels avoids relaunching
+  the entire forward kernel during the backward pass when residuals such as
+  FlashAttention LSE or recurrent states are produced by a custom kernel.
+  """
+  return (prim.name in _CUSTOM_KERNEL_PRIMITIVE_NAMES or
+          prim.name.endswith("_kernel_call"))
+
+
+def _safe_int_prod(dims: Iterable[Any]) -> int | None:
+  prod = 1
+  for d in dims:
+    if not isinstance(d, (int, np.integer)):
+      return None
+    prod *= int(d)
+  return prod
+
+
+def _dot_general_flops_and_bytes(
+    lhs: Any, rhs: Any, params: dict[str, Any]
+) -> tuple[float, float, float] | None:
+  if not (hasattr(lhs, "shape") and hasattr(rhs, "shape") and
+          hasattr(lhs, "dtype") and hasattr(rhs, "dtype")):
+    return None
+  (lhs_c, _), (lhs_b, rhs_b) = params["dimension_numbers"]
+  lhs_shape, rhs_shape = lhs.shape, rhs.shape
+  batch = _safe_int_prod(lhs_shape[d] for d in lhs_b)
+  contract = _safe_int_prod(lhs_shape[d] for d in lhs_c)
+  lhs_nc = _safe_int_prod(
+      lhs_shape[d] for d in range(len(lhs_shape))
+      if d not in lhs_b and d not in lhs_c)
+  rhs_c = params["dimension_numbers"][0][1]
+  rhs_nc = _safe_int_prod(
+      rhs_shape[d] for d in range(len(rhs_shape))
+      if d not in rhs_b and d not in rhs_c)
+  if batch is None or contract is None or lhs_nc is None or rhs_nc is None:
+    return None
+  flops = 2.0 * batch * lhs_nc * rhs_nc * contract
+  lhs_bytes = batch * lhs_nc * contract * (dtypes.itemsize_bits(lhs.dtype) / 8.0)
+  rhs_bytes = batch * rhs_nc * contract * (dtypes.itemsize_bits(rhs.dtype) / 8.0)
+  out_dtype = params.get("preferred_element_type")
+  if out_dtype is None:
+    out_dtype = dtypes.result_type(lhs.dtype, rhs.dtype)
+  out_bytes = batch * lhs_nc * rhs_nc * (dtypes.itemsize_bits(out_dtype) / 8.0)
+  return flops, lhs_bytes + rhs_bytes, out_bytes
+
+
+def _conv_general_dilated_flops_and_bytes(
+    lhs: Any, rhs: Any, params: dict[str, Any]
+) -> tuple[float, float, float] | None:
+  if not (hasattr(lhs, "shape") and hasattr(rhs, "shape") and
+          hasattr(lhs, "dtype") and hasattr(rhs, "dtype")):
+    return None
+  lhs_elems = _safe_int_prod(lhs.shape)
+  rhs_elems = _safe_int_prod(rhs.shape)
+  if lhs_elems is None or rhs_elems is None:
+    return None
+  try:
+    eval_params = dict(params)
+    eval_params.setdefault("out_sharding", None)
+    out_aval = lax_convolution.conv_general_dilated_p.abstract_eval(
+        lhs, rhs, **eval_params)[0]
+  except Exception:
+    return None
+  out_elems = _safe_int_prod(out_aval.shape)
+  if out_elems is None:
+    return None
+  _, rhs_spec, _ = params["dimension_numbers"]
+  in_channels_per_group = int(rhs.shape[rhs_spec[1]])
+  kernel_spatial = _safe_int_prod(rhs.shape[d] for d in rhs_spec[2:])
+  if kernel_spatial is None:
+    return None
+  flops = 2.0 * out_elems * in_channels_per_group * kernel_spatial
+  lhs_bytes = lhs_elems * (dtypes.itemsize_bits(lhs.dtype) / 8.0)
+  rhs_bytes = rhs_elems * (dtypes.itemsize_bits(rhs.dtype) / 8.0)
+  out_bytes = out_elems * (dtypes.itemsize_bits(out_aval.dtype) / 8.0)
+  return flops, lhs_bytes + rhs_bytes, out_bytes
+
+
+def arithmetic_intensity_saveable(
+    min_flops_per_byte: float = 32.0,
+    *,
+    max_expansion_ratio: float | None = 4.0,
+    save_custom_kernels: bool = True,
+    save_names: Iterable[str] = (),
+) -> Callable[..., bool]:
+  """Save high arithmetic-intensity compute ops and custom kernels; recompute cheap ops.
+
+  Unlike ``dots_with_no_batch_dims_saveable``, this policy evaluates exact
+  FLOPs-per-byte arithmetic intensity for both batched and unbatched
+  ``dot_general`` (e.g., per-head or TTT inner-loop projections) as well as
+  ``conv_general_dilated`` while rejecting large memory-expanding matrix
+  multiplies (such as unfused ``Q @ K^T`` attention scores) via
+  ``max_expansion_ratio`` and recomputing low-intensity ops (pointwise
+  activations, casts, normalizations, small block multiplies, and short
+  depthwise convolutions).
+
+  Args:
+    min_flops_per_byte: Minimum ``flops / (input_bytes + output_bytes)`` needed
+      to save a ``dot_general`` or ``conv_general_dilated`` output.
+    max_expansion_ratio: If not None, do not save an op whose
+      ``output_bytes > max_expansion_ratio * input_bytes`` (guards against
+      saving quadratic score matrices like ``Q @ K^T``).
+    save_custom_kernels: If True, also save outputs of custom kernel primitives
+      (see :func:`custom_kernels_saveable`).
+    save_names: Optional checkpoint names (from :func:`checkpoint_name`) to
+      save unconditionally.
+  """
+  save_names_set = frozenset(save_names)
+
+  def policy(prim, *args, **params) -> bool:
+    if save_names_set and prim is name_p:
+      return params["name"] in save_names_set
+    if save_custom_kernels and custom_kernels_saveable(prim, *args, **params):
+      return True
+    if prim.name == "scaled_matmul_wrapper":
+      return True
+    stats = None
+    if prim is lax_internal.dot_general_p and len(args) >= 2:
+      stats = _dot_general_flops_and_bytes(args[0], args[1], params)
+    elif prim is lax_convolution.conv_general_dilated_p and len(args) >= 2:
+      stats = _conv_general_dilated_flops_and_bytes(args[0], args[1], params)
+    if stats is None:
+      return False
+    flops, in_bytes, out_bytes = stats
+    total_bytes = in_bytes + out_bytes
+    if total_bytes <= 0.0:
+      return False
+    if (max_expansion_ratio is not None and in_bytes > 0.0 and
+        out_bytes > max_expansion_ratio * in_bytes):
+      return False
+    return (flops / total_bytes) >= min_flops_per_byte
+
+  return policy
+
+
 # Please update the file docs/gradient-checkpointing.md with any new
 # policies to keep the doc in sync.
 checkpoint_policies = types.SimpleNamespace(
@@ -190,6 +339,8 @@ checkpoint_policies = types.SimpleNamespace(
     dots_with_no_batch_dims_saveable=dots_with_no_batch_dims_saveable,
     checkpoint_dots_with_no_batch_dims=dots_with_no_batch_dims_saveable,
     offload_dot_with_no_batch_dims=offload_dot_with_no_batch_dims,
+    custom_kernels_saveable=custom_kernels_saveable,
+    arithmetic_intensity_saveable=arithmetic_intensity_saveable,
     save_anything_except_these_names=save_anything_except_these_names,
     save_any_names_but_these=save_any_names_but_these,
     save_only_these_names=save_only_these_names,
