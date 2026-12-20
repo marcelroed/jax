@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence, Iterable
 from functools import partial
 import logging
+import os
 from typing import Any
 import types
 
@@ -871,7 +872,10 @@ def _remat_partition_rule(in_avals, out_avals, *args, jaxpr, prevent_cse,
       *consts, *args, jaxpr=new_jaxpr, prevent_cse=new_cse,
       differentiated=differentiated, policy=policy)
 
-mlir.register_lowering(remat_p, _remat_lowering)
+_remat_inline_mode: bool | core.Inline = {
+    '1': True, 'auto': False, '0': False, 'false': False,
+}.get(os.getenv('JAX_REMAT_INLINE', ''), core.Inline.XLA_LATE)
+mlir.register_lowering(remat_p, _remat_lowering, inline=_remat_inline_mode)
 core.decompose_partition_rules[remat_p] = _remat_partition_rule
 
 
